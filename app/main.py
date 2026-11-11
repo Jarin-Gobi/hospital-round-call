@@ -126,3 +126,163 @@ def summary(_: str = Depends(require_staff), db: Session = Depends(db_session)):
     return {
         'rooms': db.scalar(select(func.count()).select_from(Room)),
         'patients': db.scalar(select(func.count()).select_from(Patient)),
+        'bed_assignments': db.scalar(select(func.count()).select_from(BedAssignment)),
+        'devices': db.scalar(select(func.count()).select_from(Device)),
+    }
+
+@app.get('/api/rooms')
+def rooms(_: str = Depends(require_staff), db: Session = Depends(db_session)):
+    output = []
+    for room in db.scalars(select(Room).order_by(Room.room_number)):
+        beds = db.execute(select(BedAssignment, Patient).join(Patient, BedAssignment.patient_id == Patient.patient_id).where(BedAssignment.room_id == room.room_id).order_by(BedAssignment.bed_number)).all()
+        output.append({
+            'room_id': room.room_id,
+            'room_number': room.room_number,
+            'capacity': room.capacity,
+            'beds': [{
+                'bed_number': a.bed_number,
+                'patient_id': a.patient_id,
+                'test_patient_name': p.test_patient_name,
+                'notification_enabled': p.notification_enabled,
+            } for a, p in beds],
+        })
+    return output
+
+@app.get('/api/notifications')
+def list_notifications(limit: int = 20, _: str = Depends(require_staff), db: Session = Depends(db_session)):
+    if not 1 <= limit <= 100:
+        raise HTTPException(422, 'limit must be 1-100')
+    notes = db.scalars(select(Notification).order_by(Notification.created_at.desc()).limit(limit)).all()
+    return [serialize_notification(note) for note in notes]
+
+class CreateNotification(BaseModel):
+    patient_id: str = Field(min_length=1, max_length=32)
+    event_id: str = Field(pattern=r'^CALL_[0-9a-f]{32}$')
+
+@app.post('/api/notifications', status_code=201)
+def create_notification(payload: CreateNotification, request: Request,
+                        x_csrf_token: str | None = Header(default=None, alias='X-CSRF-Token'),
+                        user: str = Depends(require_staff), db: Session = Depends(db_session)):
+    # For the dashboard we require its CSRF token. Administrative API-key scripts
+    # are intentionally read-only during this stage.
+    if user == 'api-admin':
+        raise HTTPException(403, '이 단계에서는 웹 대시보드에서만 알림을 생성할 수 있습니다.')
+    ensure_csrf(request, x_csrf_token)
+
+    existing = db.get(Notification, payload.event_id)
+    if existing:
+        if existing.patient_id != payload.patient_id:
+            raise HTTPException(409, 'event_id가 다른 환자에 사용되었습니다.')
+        return JSONResponse(serialize_notification(existing), status_code=200)
+
+    assignment = db.scalar(select(BedAssignment).where(BedAssignment.patient_id == payload.patient_id))
+    patient = db.get(Patient, payload.patient_id)
+    if not assignment or not patient:
+        raise HTTPException(404, '배정된 환자를 찾을 수 없습니다.')
+    if not patient.notification_enabled:
+        raise HTTPException(409, '이 환자의 알림 기능은 비활성화되어 있습니다.')
+    room = db.get(Room, assignment.room_id)
+    message = f'{room.room_number}호 환자분, 의사 선생님께서 회진을 위해 방문하십니다.'
+    notification = Notification(
+        event_id=payload.event_id, patient_id=patient.patient_id,
+        room_number_snapshot=room.room_number,
+        bed_number_snapshot=assignment.bed_number,
+        message=message,
+        # SMS is recorded only as a test-mode event. No external SMS is sent.
+        sms_status='test_mode', esp32_status='pending', arduino_status='pending',
+    )
+    db.add(notification)
+    db.add(SmsDelivery(event_id=payload.event_id, status='test_mode'))
+    db.add(NotificationDelivery(event_id=payload.event_id, device_id='ESP32-001', status='pending', attempt_count=0))
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        # Unique event id may be concurrently posted from the same tab.
+        found = db.get(Notification, payload.event_id)
+        if found and found.patient_id == payload.patient_id:
+            return JSONResponse(serialize_notification(found), status_code=200)
+        logger.exception('Notification insert failed')
+        raise HTTPException(503, '이벤트 저장 중 오류가 발생했습니다.')
+    return serialize_notification(notification)
+
+
+# Device API: polling, then separate receipt acknowledgements.
+# Render's free service may sleep and delay requests; the device must retry.
+def require_device(authorization: str | None = Header(default=None, alias='Authorization')) -> str:
+    key = os.getenv('DEVICE_API_KEY', '')
+    if len(key) < 32 or not authorization or not authorization.startswith('Bearer '):
+        raise HTTPException(401, '장치 인증 실패')
+    if not hmac.compare_digest(authorization[7:], key):
+        raise HTTPException(401, '장치 인증 실패')
+    return 'ESP32-001'
+
+@app.get('/api/device/notifications')
+def poll_device(device_id: str, authorized_id: str = Depends(require_device), db: Session = Depends(db_session)):
+    if device_id != authorized_id:
+        raise HTTPException(403, '해당 장치의 알림만 조회할 수 있습니다.')
+    device = db.get(Device, authorized_id)
+    if device is None:
+        raise HTTPException(404, '등록되지 않은 장치입니다.')
+    device.last_connected_at = datetime.now(timezone.utc)
+    device.device_status = 'connected'
+    # Stage 6 queue: retry only until ESP32 ACK; Arduino ACK is a separate stage.
+    # This lets the device receive subsequent events while Arduino is disconnected.
+    # Row locking prevents simultaneous claims; event_id-based ACK is idempotent.
+    row = db.execute(
+        select(NotificationDelivery, Notification)
+        .join(Notification, Notification.event_id == NotificationDelivery.event_id)
+        .where(NotificationDelivery.device_id == authorized_id,
+               NotificationDelivery.status.in_(['pending', 'sent']))
+        .order_by(Notification.created_at, Notification.event_id)
+        .limit(1)
+        .with_for_update(of=NotificationDelivery, skip_locked=True)
+    ).first()
+    if row is None:
+        db.commit()
+        return {'event': None}
+    delivery, note = row
+    delivery.attempt_count += 1
+    if delivery.status == 'pending':
+        delivery.status = 'sent'
+    if note.esp32_status == 'pending':
+        note.esp32_status = 'sent'
+    answer = {
+        'event': 'ROUND_CALL', 'event_id': note.event_id,
+        'patient_id': note.patient_id, 'room_number': note.room_number_snapshot,
+        'bed_number': note.bed_number_snapshot, 'message': note.message,
+        'timestamp': note.created_at.isoformat(),
+    }
+    db.commit()
+    return answer
+
+class DeviceAck(BaseModel):
+    device_id: str = Field(min_length=1, max_length=40)
+    event_id: str = Field(pattern=r'^CALL_[0-9a-f]{32}$')
+    stage: str = Field(pattern=r'^(esp32_received|arduino_received)$')
+
+@app.post('/api/device/ack')
+def device_ack(payload: DeviceAck, authorized_id: str = Depends(require_device), db: Session = Depends(db_session)):
+    if payload.device_id != authorized_id:
+        raise HTTPException(403, '장치 ID가 일치하지 않습니다.')
+    delivery = db.scalar(select(NotificationDelivery).where(
+        NotificationDelivery.device_id == authorized_id,
+        NotificationDelivery.event_id == payload.event_id).with_for_update())
+    if not delivery:
+        raise HTTPException(404, '전송 대상 이벤트가 없습니다.')
+    note = db.get(Notification, payload.event_id)
+    if note is None:
+        raise HTTPException(404, '이벤트가 없습니다.')
+    if payload.stage == 'esp32_received':
+        if delivery.status not in ('esp32_received','arduino_received'):
+            delivery.status = 'esp32_received'
+        note.esp32_status = 'received'
+    else:
+        if delivery.status not in ('esp32_received','arduino_received'):
+            raise HTTPException(409, 'ESP32 수신 ACK가 먼저 필요합니다.')
+        delivery.status = 'arduino_received'
+        delivery.arduino_ack_at = datetime.now(timezone.utc)
+        note.esp32_status = 'received'
+        note.arduino_status = 'received'
+    db.commit()
+    return {'event_id': payload.event_id, 'stage': payload.stage, 'ok': True}
