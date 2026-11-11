@@ -1,4 +1,6 @@
 import logging
+import hashlib
+import hmac
 import os
 import re
 import uuid
@@ -16,7 +18,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.templating import Jinja2Templates
 
 from .database import Base, SessionLocal, engine
-from .models import BedAssignment, Device, Notification, NotificationDelivery, Patient, Room
+from .models import BedAssignment, Device, Notification, NotificationDelivery, SmsDelivery, Patient, Room
 from . import models  # register all SQLAlchemy tables
 from .security import check_password, ensure_csrf, require_staff, start_session
 from .seed import seed_demo_data
@@ -39,7 +41,7 @@ async def lifespan(app: FastAPI):
     yield
     engine.dispose()
 
-app = FastAPI(title='Hospital Round Call - Stage 4', version='0.4.0', docs_url=None, redoc_url=None, lifespan=lifespan)
+app = FastAPI(title='Hospital Round Call - Stage 5', version='0.5.0', docs_url=None, redoc_url=None, lifespan=lifespan)
 # Render terminates HTTPS at its proxy. The public site always uses HTTPS.
 secret = os.getenv('SESSION_SECRET', '')
 if len(secret) < 32:
@@ -186,11 +188,12 @@ def create_notification(payload: CreateNotification, request: Request,
         room_number_snapshot=room.room_number,
         bed_number_snapshot=assignment.bed_number,
         message=message,
-        # Not a claim of physical delivery: integration begins in later stages.
-        sms_status='not_connected', esp32_status='not_connected', arduino_status='not_connected',
+        # SMS is recorded only as a test-mode event. No external SMS is sent.
+        sms_status='test_mode', esp32_status='pending', arduino_status='pending',
     )
     db.add(notification)
-    # We intentionally do NOT enqueue a delivery or simulate success yet.
+    db.add(SmsDelivery(event_id=payload.event_id, status='test_mode'))
+    db.add(NotificationDelivery(event_id=payload.event_id, device_id='ESP32-001', status='pending', attempt_count=0))
     try:
         db.commit()
     except Exception:
@@ -202,3 +205,83 @@ def create_notification(payload: CreateNotification, request: Request,
         logger.exception('Notification insert failed')
         raise HTTPException(503, '이벤트 저장 중 오류가 발생했습니다.')
     return serialize_notification(notification)
+
+
+# Device API: polling, then separate receipt acknowledgements.
+# Render's free service may sleep and delay requests; the device must retry.
+def require_device(authorization: str | None = Header(default=None, alias='Authorization')) -> str:
+    key = os.getenv('DEVICE_API_KEY', '')
+    if len(key) < 32 or not authorization or not authorization.startswith('Bearer '):
+        raise HTTPException(401, '장치 인증 실패')
+    if not hmac.compare_digest(authorization[7:], key):
+        raise HTTPException(401, '장치 인증 실패')
+    return 'ESP32-001'
+
+@app.get('/api/device/notifications')
+def poll_device(device_id: str, authorized_id: str = Depends(require_device), db: Session = Depends(db_session)):
+    if device_id != authorized_id:
+        raise HTTPException(403, '해당 장치의 알림만 조회할 수 있습니다.')
+    device = db.get(Device, authorized_id)
+    if device is None:
+        raise HTTPException(404, '등록되지 않은 장치입니다.')
+    device.last_connected_at = datetime.now(timezone.utc)
+    device.device_status = 'connected'
+    # Read only one outstanding delivery at a time, and retry it until Arduino ACK.
+    # PostgreSQL row lock reduces concurrent duplicate claims; device must still deduplicate event_id.
+    row = db.execute(
+        select(NotificationDelivery, Notification)
+        .join(Notification, Notification.event_id == NotificationDelivery.event_id)
+        .where(NotificationDelivery.device_id == authorized_id,
+               NotificationDelivery.status.in_(['pending','sent','esp32_received']))
+        .order_by(Notification.created_at, Notification.event_id)
+        .limit(1)
+        .with_for_update(of=NotificationDelivery, skip_locked=True)
+    ).first()
+    if row is None:
+        db.commit()
+        return {'event': None}
+    delivery, note = row
+    delivery.attempt_count += 1
+    if delivery.status == 'pending':
+        delivery.status = 'sent'
+    if note.esp32_status == 'pending':
+        note.esp32_status = 'sent'
+    answer = {
+        'event': 'ROUND_CALL', 'event_id': note.event_id,
+        'patient_id': note.patient_id, 'room_number': note.room_number_snapshot,
+        'bed_number': note.bed_number_snapshot, 'message': note.message,
+        'timestamp': note.created_at.isoformat(),
+    }
+    db.commit()
+    return answer
+
+class DeviceAck(BaseModel):
+    device_id: str = Field(min_length=1, max_length=40)
+    event_id: str = Field(pattern=r'^CALL_[0-9a-f]{32}$')
+    stage: str = Field(pattern=r'^(esp32_received|arduino_received)$')
+
+@app.post('/api/device/ack')
+def device_ack(payload: DeviceAck, authorized_id: str = Depends(require_device), db: Session = Depends(db_session)):
+    if payload.device_id != authorized_id:
+        raise HTTPException(403, '장치 ID가 일치하지 않습니다.')
+    delivery = db.scalar(select(NotificationDelivery).where(
+        NotificationDelivery.device_id == authorized_id,
+        NotificationDelivery.event_id == payload.event_id).with_for_update())
+    if not delivery:
+        raise HTTPException(404, '전송 대상 이벤트가 없습니다.')
+    note = db.get(Notification, payload.event_id)
+    if note is None:
+        raise HTTPException(404, '이벤트가 없습니다.')
+    if payload.stage == 'esp32_received':
+        if delivery.status not in ('esp32_received','arduino_received'):
+            delivery.status = 'esp32_received'
+        note.esp32_status = 'received'
+    else:
+        if delivery.status not in ('esp32_received','arduino_received'):
+            raise HTTPException(409, 'ESP32 수신 ACK가 먼저 필요합니다.')
+        delivery.status = 'arduino_received'
+        delivery.arduino_ack_at = datetime.now(timezone.utc)
+        note.esp32_status = 'received'
+        note.arduino_status = 'received'
+    db.commit()
+    return {'event_id': payload.event_id, 'stage': payload.stage, 'ok': True}

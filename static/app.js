@@ -46,7 +46,7 @@ function renderPatients(){
 function openConfirm(room,bed){selectedPatient={room,bed};inFlightEventId=null;
  $('modalDesc').textContent='아래 환자의 고유번호와 침상을 확인해 주세요.';
  const t=$('modalTarget');clear(t);t.append(node('div','',`병실: ${room.room_number}호 / ${bed.bed_number}번 침상`),node('strong','',`환자 번호: ${bed.patient_id}`));
- $('confirmBtn').disabled=false;$('confirmBtn').textContent='알림 기록 생성';$('confirmModal').hidden=false;$('confirmBtn').focus();}
+ $('confirmBtn').disabled=false;$('confirmBtn').textContent='회진 알림 요청';$('confirmModal').hidden=false;$('confirmBtn').focus();}
 function closeConfirm(){if($('confirmBtn').disabled)return;$('confirmModal').hidden=true;selectedPatient=null;inFlightEventId=null;}
 $('modalClose').addEventListener('click',closeConfirm);$('cancelBtn').addEventListener('click',closeConfirm);
 $('confirmModal').addEventListener('click',(e)=>{if(e.target===$('confirmModal'))closeConfirm();});
@@ -60,7 +60,7 @@ $('confirmBtn').addEventListener('click',async()=>{
  try{
   const result=await api('/api/notifications',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({patient_id:selectedPatient.bed.patient_id,event_id:inFlightEventId})});
   $('confirmModal').hidden=true;selectedPatient=null;inFlightEventId=null;
-  toast(`${result.patient_id} 환자 회진 알림 기록을 생성했습니다. 실제 전송은 아직 이루어지지 않았습니다.`);
+  toast(`${result.patient_id} 환자 회진 알림을 등록했습니다. 장치 수신 상태는 이력에서 확인하세요.`);
   await refreshHistory();
  }catch(e){toast('이벤트 저장 확인 실패: '+e.message+' · 다시 누르면 동일 이벤트 ID로 재시도합니다.');
   button.disabled=false;button.textContent='다시 시도';
@@ -72,7 +72,7 @@ async function refreshHistory(){
  if(!events.length){const row=node('tr');td(row,'아직 생성된 알림이 없습니다.').colSpan=6;body.append(row);return;}
  for(const ev of events){const row=node('tr');const time=td(row,fmt(ev.created_at));time.append(node('div','event-id',ev.event_id.slice(0,22)+'…'));
   td(row,ev.patient_id);td(row,ev.room_number+'호 / '+ev.bed_number+'번');
-  for(let i=0;i<3;i++){const e=node('td');e.append(node('span','hist-status','미연동'));row.append(e);}body.append(row);}
+  for(const state of [ev.sms_status,ev.esp32_status,ev.arduino_status]){const e=node('td');const names={test_mode:'테스트 모드',pending:'대기',sent:'장치 API 조회됨',received:'수신 확인',not_connected:'미연동',failed:'실패'};e.append(node('span','hist-status',names[state]||state));row.append(e);}body.append(row);}
 }
 $('refreshBtn').addEventListener('click',()=>refreshHistory().catch(e=>toast(e.message)));
 $('logoutBtn').addEventListener('click',async()=>{
