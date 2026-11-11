@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>의료진 로그인 | 회진 알림</title><link rel="stylesheet" href="/static/style.css"></head>
+<body class="login-page"><main class="login-shell"><section class="login-card">
+<div class="brand"><span class="brand-mark">✚</span><span>ROUND CALL <small>병실 회진 알림 관리</small></span></div>
+<div class="login-hero"><p class="eyebrow">HOSPITAL STAFF PORTAL</p><h1>의료진 로그인</h1><p>가상 환자 데이터를 이용하는 개발용 회진 알림 시스템입니다.</p></div>
+{% if error %}<div class="alert error" role="alert">{{ error }}</div>{% endif %}
+<form action="/login" method="post" class="login-form">
+<label for="username">아이디</label><input required id="username" name="username" autocomplete="username" placeholder="의료진 아이디">
+<label for="password">비밀번호</label><input required id="password" name="password" type="password" autocomplete="current-password" placeholder="비밀번호">
+<button class="btn primary" type="submit">로그인 <span aria-hidden="true">→</span></button>
+</form><p class="demo-note">테스트 환경 전용 · 실제 환자 정보 입력 금지</p>
+</section><aside class="login-aside"><div class="cross">✚</div><h2>정확한 대상 확인에서<br>시작하는 회진 알림</h2><p>병실 선택 · 환자 고유번호 확인 · 이력 추적</p><div class="aside-meta"><span>5개 병실</span><span>30명 가상 환자</span><span>HTTPS</span></div></aside></main></body></html>

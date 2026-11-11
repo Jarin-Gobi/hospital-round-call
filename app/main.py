@@ -1,50 +1,73 @@
 import logging
 import os
-from datetime import datetime, timezone
+import re
+import uuid
 from contextlib import asynccontextmanager
-from fastapi import Depends, FastAPI, Header, HTTPException, status
-from sqlalchemy import select, func, text
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.templating import Jinja2Templates
+
 from .database import Base, SessionLocal, engine
-from .models import Room, Patient, BedAssignment, Device  # also load all tables below
-from . import models
+from .models import BedAssignment, Device, Notification, NotificationDelivery, Patient, Room
+from . import models  # register all SQLAlchemy tables
+from .security import check_password, ensure_csrf, require_staff, start_session
 from .seed import seed_demo_data
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('hospital-round')
+ROOT = Path(__file__).resolve().parents[1]
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Database bootstrap is controlled by a separate flag and cannot be triggered from the web.
-    # On connection failure keep /health available for diagnosing deployment.
-    if os.environ.get('AUTO_INIT_DEMO', 'false').lower() == 'true':
+    # Schema from stage 3 is unchanged; this is safe for its existing tables.
+    if os.getenv('AUTO_INIT_DEMO', 'false').lower() == 'true':
         try:
             Base.metadata.create_all(bind=engine)
             with SessionLocal() as db:
                 seed_demo_data(db)
             logger.info('Demo database initialization successful')
         except Exception:
-            logger.exception('Demo database initialization failed (no credentials printed)')
+            logger.exception('Demo database initialization failed')
     yield
     engine.dispose()
 
-app = FastAPI(title='Hospital Round Call - Stage 3', version='0.3.0', docs_url=None, redoc_url=None, lifespan=lifespan)
+app = FastAPI(title='Hospital Round Call - Stage 4', version='0.4.0', docs_url=None, redoc_url=None, lifespan=lifespan)
+# Render terminates HTTPS at its proxy. The public site always uses HTTPS.
+secret = os.getenv('SESSION_SECRET', '')
+if len(secret) < 32:
+    raise RuntimeError('SESSION_SECRET must be set to a random value of at least 32 characters')
+app.add_middleware(SessionMiddleware, secret_key=secret, same_site='lax', https_only=os.getenv('COOKIE_SECURE', 'true').lower() != 'false', max_age=8 * 3600)
+app.mount('/static', StaticFiles(directory=str(ROOT / 'static')), name='static')
+templates = Jinja2Templates(directory=str(ROOT / 'templates'))
 
 def db_session():
     with SessionLocal() as db:
         yield db
 
-def require_admin_key(x_admin_key: str | None = Header(default=None, alias='X-Admin-Key')):
-    from secrets import compare_digest
-    expected = os.environ.get('ADMIN_API_KEY', '')
-    if not expected:
-        raise HTTPException(status_code=503, detail='Admin API is not configured')
-    if x_admin_key is None or not compare_digest(x_admin_key, expected):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid admin credentials')
+
+def serialize_notification(note: Notification):
+    return {
+        'event_id': note.event_id, 'patient_id': note.patient_id,
+        'room_number': note.room_number_snapshot,
+        'bed_number': note.bed_number_snapshot,
+        'message': note.message,
+        'created_at': note.created_at.isoformat(),
+        'sms_status': note.sms_status,
+        'esp32_status': note.esp32_status,
+        'arduino_status': note.arduino_status,
+    }
 
 @app.get('/')
-def root():
-    return {'service': 'hospital-round-call', 'stage': 3, 'message': 'Render server running'}
+def root(request: Request):
+    return RedirectResponse('/dashboard' if request.session.get('staff') else '/login', status_code=303)
 
 @app.get('/health')
 def health():
@@ -57,35 +80,125 @@ def health_db():
             db.execute(text('SELECT 1'))
         return {'database': 'connected'}
     except Exception:
-        logger.exception('Database health check failed')
-        raise HTTPException(status_code=503, detail='Database connection failed; see Render logs')
+        logger.exception('DB health failed')
+        raise HTTPException(503, 'Database connection failed; see Render logs')
 
-@app.get('/api/summary', dependencies=[Depends(require_admin_key)])
-def summary(db: Session = Depends(db_session)):
-    try:
-        return {
-            'rooms': db.scalar(select(func.count()).select_from(Room)),
-            'patients': db.scalar(select(func.count()).select_from(Patient)),
-            'bed_assignments': db.scalar(select(func.count()).select_from(BedAssignment)),
-            'devices': db.scalar(select(func.count()).select_from(Device)),
-        }
-    except Exception:
-        logger.exception('Database summary failed')
-        raise HTTPException(status_code=503, detail='Database query failed')
+@app.get('/login', response_class=HTMLResponse)
+def login_form(request: Request):
+    if request.session.get('staff'):
+        return RedirectResponse('/dashboard', status_code=303)
+    return templates.TemplateResponse(request, 'login.html', {'error': None})
 
-@app.get('/api/rooms', dependencies=[Depends(require_admin_key)])
-def rooms(db: Session = Depends(db_session)):
+@app.post('/login')
+async def login(request: Request):
+    from urllib.parse import parse_qs
+    # Small form body; no python-multipart dependency needed for URL-encoded forms.
+    body = (await request.body()).decode('utf-8')
+    fields = parse_qs(body, keep_blank_values=True)
+    username = (fields.get('username') or [''])[0]
+    password = (fields.get('password') or [''])[0]
+    expected_name = os.getenv('STAFF_USERNAME', 'admin')
+    if username != expected_name or not check_password(password):
+        logger.warning('Staff login rejected')
+        return templates.TemplateResponse(request, 'login.html', {'error': '아이디 또는 비밀번호가 올바르지 않습니다.'}, status_code=401)
+    start_session(request, username)
+    return RedirectResponse('/dashboard', status_code=303)
+
+@app.post('/logout')
+def logout(request: Request, x_csrf_token: str | None = Header(default=None, alias='X-CSRF-Token')):
+    ensure_csrf(request, x_csrf_token)
+    request.session.clear()
+    return {'ok': True}
+
+@app.get('/dashboard', response_class=HTMLResponse)
+def dashboard(request: Request):
+    if not request.session.get('staff'):
+        return RedirectResponse('/login', status_code=303)
+    return templates.TemplateResponse(request, 'dashboard.html', {
+        'username': request.session['staff'],
+        'csrf_token': request.session.get('csrf', ''),
+    })
+
+@app.get('/api/summary')
+def summary(_: str = Depends(require_staff), db: Session = Depends(db_session)):
+    return {
+        'rooms': db.scalar(select(func.count()).select_from(Room)),
+        'patients': db.scalar(select(func.count()).select_from(Patient)),
+        'bed_assignments': db.scalar(select(func.count()).select_from(BedAssignment)),
+        'devices': db.scalar(select(func.count()).select_from(Device)),
+    }
+
+@app.get('/api/rooms')
+def rooms(_: str = Depends(require_staff), db: Session = Depends(db_session)):
+    output = []
+    for room in db.scalars(select(Room).order_by(Room.room_number)):
+        beds = db.execute(select(BedAssignment, Patient).join(Patient, BedAssignment.patient_id == Patient.patient_id).where(BedAssignment.room_id == room.room_id).order_by(BedAssignment.bed_number)).all()
+        output.append({
+            'room_id': room.room_id,
+            'room_number': room.room_number,
+            'capacity': room.capacity,
+            'beds': [{
+                'bed_number': a.bed_number,
+                'patient_id': a.patient_id,
+                'test_patient_name': p.test_patient_name,
+                'notification_enabled': p.notification_enabled,
+            } for a, p in beds],
+        })
+    return output
+
+@app.get('/api/notifications')
+def list_notifications(limit: int = 20, _: str = Depends(require_staff), db: Session = Depends(db_session)):
+    if not 1 <= limit <= 100:
+        raise HTTPException(422, 'limit must be 1-100')
+    notes = db.scalars(select(Notification).order_by(Notification.created_at.desc()).limit(limit)).all()
+    return [serialize_notification(note) for note in notes]
+
+class CreateNotification(BaseModel):
+    patient_id: str = Field(min_length=1, max_length=32)
+    event_id: str = Field(pattern=r'^CALL_[0-9a-f]{32}$')
+
+@app.post('/api/notifications', status_code=201)
+def create_notification(payload: CreateNotification, request: Request,
+                        x_csrf_token: str | None = Header(default=None, alias='X-CSRF-Token'),
+                        user: str = Depends(require_staff), db: Session = Depends(db_session)):
+    # For the dashboard we require its CSRF token. Administrative API-key scripts
+    # are intentionally read-only during this stage.
+    if user == 'api-admin':
+        raise HTTPException(403, '이 단계에서는 웹 대시보드에서만 알림을 생성할 수 있습니다.')
+    ensure_csrf(request, x_csrf_token)
+
+    existing = db.get(Notification, payload.event_id)
+    if existing:
+        if existing.patient_id != payload.patient_id:
+            raise HTTPException(409, 'event_id가 다른 환자에 사용되었습니다.')
+        return JSONResponse(serialize_notification(existing), status_code=200)
+
+    assignment = db.scalar(select(BedAssignment).where(BedAssignment.patient_id == payload.patient_id))
+    patient = db.get(Patient, payload.patient_id)
+    if not assignment or not patient:
+        raise HTTPException(404, '배정된 환자를 찾을 수 없습니다.')
+    if not patient.notification_enabled:
+        raise HTTPException(409, '이 환자의 알림 기능은 비활성화되어 있습니다.')
+    room = db.get(Room, assignment.room_id)
+    message = f'{room.room_number}호 환자분, 의사 선생님께서 회진을 위해 방문하십니다.'
+    notification = Notification(
+        event_id=payload.event_id, patient_id=patient.patient_id,
+        room_number_snapshot=room.room_number,
+        bed_number_snapshot=assignment.bed_number,
+        message=message,
+        # Not a claim of physical delivery: integration begins in later stages.
+        sms_status='not_connected', esp32_status='not_connected', arduino_status='not_connected',
+    )
+    db.add(notification)
+    # We intentionally do NOT enqueue a delivery or simulate success yet.
     try:
-        all_rooms = db.scalars(select(Room).order_by(Room.room_number)).all()
-        result = []
-        for room in all_rooms:
-            assignments = db.scalars(select(BedAssignment).where(BedAssignment.room_id == room.room_id).order_by(BedAssignment.bed_number)).all()
-            result.append({
-                'room_number': room.room_number,
-                'capacity': room.capacity,
-                'beds': [{'bed_number': a.bed_number, 'patient_id': a.patient_id} for a in assignments]
-            })
-        return result
+        db.commit()
     except Exception:
-        logger.exception('Rooms query failed')
-        raise HTTPException(status_code=503, detail='Database query failed')
+        db.rollback()
+        # Unique event id may be concurrently posted from the same tab.
+        found = db.get(Notification, payload.event_id)
+        if found and found.patient_id == payload.patient_id:
+            return JSONResponse(serialize_notification(found), status_code=200)
+        logger.exception('Notification insert failed')
+        raise HTTPException(503, '이벤트 저장 중 오류가 발생했습니다.')
+    return serialize_notification(notification)
