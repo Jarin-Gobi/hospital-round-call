@@ -41,7 +41,7 @@ async def lifespan(app: FastAPI):
     yield
     engine.dispose()
 
-app = FastAPI(title='Hospital Round Call - Stage 5', version='0.5.0', docs_url=None, redoc_url=None, lifespan=lifespan)
+app = FastAPI(title='Hospital Round Call', version='0.6.0', docs_url=None, redoc_url=None, lifespan=lifespan)
 # Render terminates HTTPS at its proxy. The public site always uses HTTPS.
 secret = os.getenv('SESSION_SECRET', '')
 if len(secret) < 32:
@@ -193,7 +193,12 @@ def create_notification(payload: CreateNotification, request: Request,
     )
     db.add(notification)
     db.add(SmsDelivery(event_id=payload.event_id, status='test_mode'))
-    db.add(NotificationDelivery(event_id=payload.event_id, device_id='ESP32-001', status='pending', attempt_count=0))
+    # Provision the direct Wi-Fi Arduino once. Do not modify old ESP32 events.
+    device_id = 'ARDUINO-001'
+    if db.get(Device, device_id) is None:
+        db.add(Device(device_id=device_id, device_name='D1 R1 ESP8266 LED+Buzzer', device_status='not_connected'))
+        db.flush()
+    db.add(NotificationDelivery(event_id=payload.event_id, device_id=device_id, status='pending', attempt_count=0))
     try:
         db.commit()
     except Exception:
@@ -215,7 +220,7 @@ def require_device(authorization: str | None = Header(default=None, alias='Autho
         raise HTTPException(401, '장치 인증 실패')
     if not hmac.compare_digest(authorization[7:], key):
         raise HTTPException(401, '장치 인증 실패')
-    return 'ESP32-001'
+    return 'ARDUINO-001'
 
 @app.get('/api/device/notifications')
 def poll_device(device_id: str, authorized_id: str = Depends(require_device), db: Session = Depends(db_session)):
@@ -226,14 +231,13 @@ def poll_device(device_id: str, authorized_id: str = Depends(require_device), db
         raise HTTPException(404, '등록되지 않은 장치입니다.')
     device.last_connected_at = datetime.now(timezone.utc)
     device.device_status = 'connected'
-    # Stage 6 queue: retry only until ESP32 ACK; Arduino ACK is a separate stage.
-    # This lets the device receive subsequent events while Arduino is disconnected.
+    # Queue: retry while no final output ACK. After output_completed, deliver the next event.
     # Row locking prevents simultaneous claims; event_id-based ACK is idempotent.
     row = db.execute(
         select(NotificationDelivery, Notification)
         .join(Notification, Notification.event_id == NotificationDelivery.event_id)
         .where(NotificationDelivery.device_id == authorized_id,
-               NotificationDelivery.status.in_(['pending', 'sent']))
+               NotificationDelivery.status.in_(['pending', 'sent', 'esp32_received']))
         .order_by(Notification.created_at, Notification.event_id)
         .limit(1)
         .with_for_update(of=NotificationDelivery, skip_locked=True)
@@ -259,30 +263,45 @@ def poll_device(device_id: str, authorized_id: str = Depends(require_device), db
 class DeviceAck(BaseModel):
     device_id: str = Field(min_length=1, max_length=40)
     event_id: str = Field(pattern=r'^CALL_[0-9a-f]{32}$')
-    stage: str = Field(pattern=r'^(esp32_received|arduino_received)$')
+    stage: str = Field(pattern=r'^(device_received|output_completed)$')
+
 
 @app.post('/api/device/ack')
 def device_ack(payload: DeviceAck, authorized_id: str = Depends(require_device), db: Session = Depends(db_session)):
     if payload.device_id != authorized_id:
         raise HTTPException(403, '장치 ID가 일치하지 않습니다.')
+
     delivery = db.scalar(select(NotificationDelivery).where(
         NotificationDelivery.device_id == authorized_id,
         NotificationDelivery.event_id == payload.event_id).with_for_update())
-    if not delivery:
+    if delivery is None:
         raise HTTPException(404, '전송 대상 이벤트가 없습니다.')
     note = db.get(Notification, payload.event_id)
     if note is None:
         raise HTTPException(404, '이벤트가 없습니다.')
-    if payload.stage == 'esp32_received':
-        if delivery.status not in ('esp32_received','arduino_received'):
-            delivery.status = 'esp32_received'
-        note.esp32_status = 'received'
-    else:
-        if delivery.status not in ('esp32_received','arduino_received'):
-            raise HTTPException(409, 'ESP32 수신 ACK가 먼저 필요합니다.')
-        delivery.status = 'arduino_received'
+
+    if payload.stage == 'device_received':
+        if delivery.status != 'arduino_received':
+            delivery.status = 'esp32_received'  # legacy DB state: direct device received
+        note.esp32_status = 'received'  # legacy UI field used for network receipt
+    elif payload.stage == 'output_completed':
+        if delivery.status not in ('esp32_received', 'arduino_received'):
+            raise HTTPException(409, 'device_received ACK가 먼저 필요합니다.')
+        delivery.status = 'arduino_received'  # legacy DB state: device output completed
         delivery.arduino_ack_at = datetime.now(timezone.utc)
         note.esp32_status = 'received'
         note.arduino_status = 'received'
+
     db.commit()
     return {'event_id': payload.event_id, 'stage': payload.stage, 'ok': True}
+
+
+@app.get('/api/device/status')
+def device_status(device_id: str, authorized_id: str = Depends(require_device), db: Session = Depends(db_session)):
+    if device_id != authorized_id:
+        raise HTTPException(403, '해당 장치만 조회할 수 있습니다.')
+    device = db.get(Device, authorized_id)
+    if device is None:
+        raise HTTPException(404, '등록되지 않은 장치입니다.')
+    return {'device_id': device.device_id, 'device_status': device.device_status,
+            'last_connected_at': device.last_connected_at.isoformat() if device.last_connected_at else None}
